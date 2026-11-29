@@ -11,3 +11,6 @@
 *.zip
 *.crx
 *.pem
+
+# Dev dependencies
+node_modules/

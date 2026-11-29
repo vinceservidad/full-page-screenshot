@@ -122,6 +122,20 @@ files, click the reload icon. The icons are already included;
 - Sticky sidebars (`position: sticky`, not full width) can still repeat down
   the image; fixed ones are handled.
 
+## Testing
+
+An end-to-end smoke test loads the unpacked extension in Chromium and drives the
+service worker: full capture and page restore, cancelling at every stage
+(including with the wrong job id or from the wrong tab), selection overlay
+cleanup, recovery from a leftover page session, orphaned-job recovery after a
+worker restart, and the popup's start/stop/reopen behaviour.
+
+```bash
+npm install
+npx playwright install chromium
+npm run test:e2e
+```
+
 ## Privacy
 
 Nothing leaves your device: no accounts, uploads, analytics or tracking. See
