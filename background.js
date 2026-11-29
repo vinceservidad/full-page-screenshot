@@ -80,8 +80,11 @@ const TRANSITIONS = {
 };
 
 // Broadcasts, persists and badges a state. Job phases go through transition().
+let lastSeq = 0;
 function setState(state) {
-  lastState = { ...state, at: Date.now() };
+  const seq = Math.max(lastSeq + 1, Date.now());
+  lastSeq = seq;
+  lastState = { ...state, at: Date.now(), seq };
   chrome.runtime.sendMessage({ type: "CAPTURE_STATE", state: lastState }).catch(() => {});
   updateBadge(lastState);
   // Persist every state, so a popup opened later (or a restarted worker) sees it.
@@ -96,12 +99,18 @@ function transition(j, phase, extra = {}) {
   j.phase = phase;
   const s = { phase, jobId: j.id, tabId: j.tab ? j.tab.id : null, mode: j.mode, target: j.target, ...extra };
   if (j.stopping && RUNNING.includes(phase)) s.stopping = true;
+  // Keep the stored-capture id in every running state until committed, so a
+  // restarted worker can delete it.
+  if (j.storedId && !j.committed && RUNNING.includes(phase) && !("storedId" in extra)) s.storedId = j.storedId;
+  if (s.storedId == null) delete s.storedId;
   setState(s);
   return true;
 }
 
-function setProgress(percent, phase = "capturing") {
-  if (job) transition(job, phase, { percent: Math.round(clamp(percent, 0, 100)) });
+// `owner` is the calling job when known; progress never drives a different
+// job than the current one.
+function setProgress(percent, phase = "capturing", owner = null) {
+  if (job && (!owner || owner === job)) transition(job, phase, { percent: Math.round(clamp(percent, 0, 100)) });
 }
 
 function updateBadge(s) {
@@ -459,7 +468,9 @@ function pageSelectRegion(timeoutMs) {
       box.style.display = "none";
       hint.style.display = "none";
       window.addEventListener("__fps_remove_overlay", teardown);
-      removeTimer = setTimeout(teardown, 4000);
+      // Long backstop only: the worker always sends __fps_remove_overlay, and a
+      // slow capture (retries) must not outlive the overlay.
+      removeTimer = setTimeout(teardown, 30000);
       frame().then(frame).then(() => setTimeout(() => resolve({ rect: val }), 30));
     };
     const onKey = (e) => {
@@ -698,6 +709,9 @@ function pageEsc(on, jobId) {
 // capture owns the page, "restoring" once undone (and removed from window).
 // `gen` is the job id; every later injection must present it.
 function pagePrepScroll(useElement, gen) {
+  // A setup that arrives after its job already gave up (queued behind a busy
+  // page) must install nothing: nobody would ever remove it.
+  if (gen != null && window.__fpsDead && window.__fpsDead.has(gen)) return null;
   const el = useElement ? window.__fpsTarget : null;
   // An earlier session (any generation) is fully undone first, so nothing it
   // hid or scrolled is orphaned.
@@ -1076,6 +1090,7 @@ function pageScrollPos(gen) {
 function pageTopRestore() {
   const s = window.__fpsTopScroll;
   window.__fpsTopScroll = null;
+  window.__fpsTarget = null;
   if (s) window.scrollTo({ top: s.y, left: s.x, behavior: "instant" });
   return true;
 }
@@ -1084,6 +1099,13 @@ function pageTopRestore() {
 // different generation's session is left alone. With no session at all, a
 // leftover pageAnalyzeTop scroll is still put back.
 function pageRestoreScroll(gen) {
+  if (gen != null) {
+    // Mark the generation dead even with no session yet, so a still-queued
+    // pagePrepScroll for it installs nothing. Keep only the most recent ones.
+    if (!window.__fpsDead) window.__fpsDead = new Set();
+    window.__fpsDead.add(gen);
+    while (window.__fpsDead.size > 20) window.__fpsDead.delete(window.__fpsDead.values().next().value);
+  }
   const st = window.__fps;
   if (st && gen != null && st.gen !== gen) return false;
   window.__fpsTarget = null;
@@ -1107,6 +1129,11 @@ function pageRestoreScroll(gen) {
 // interrupted capture of any generation left behind.
 function pageCleanup() {
   const st = window.__fps;
+  if (st && st.gen != null) {
+    if (!window.__fpsDead) window.__fpsDead = new Set();
+    window.__fpsDead.add(st.gen);
+    while (window.__fpsDead.size > 20) window.__fpsDead.delete(window.__fpsDead.values().next().value);
+  }
   if (st) {
     if (typeof st.restore === "function") st.restore();
     else delete window.__fps;
@@ -1437,16 +1464,22 @@ async function encodeCrop(blob, crop, vw, format, quality) {
 // ===========================================================================
 
 // Esc listeners in every frame (focus may be inside an iframe).
-async function escAllFrames(tabId, on, jobId) {
-  await withTimeout(
-    chrome.scripting.executeScript({
-      target: { tabId, allFrames: true },
-      func: pageEsc,
-      args: [on, jobId == null ? null : jobId],
-    }),
-    5000,
-    "timeout"
-  ).catch(() => {});
+// Resolves true on success, false on failure/timeout (never throws).
+async function escAllFrames(tabId, on, jobId, timeoutMs = 5000) {
+  try {
+    await withTimeout(
+      chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        func: pageEsc,
+        args: [on, jobId == null ? null : jobId],
+      }),
+      timeoutMs,
+      "timeout"
+    );
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 // Undo whatever an interrupted capture (of any generation) left in any frame
@@ -1580,6 +1613,7 @@ async function runFull(j) {
       }
 
       try {
+        j.scrolling = true;
         cap = await captureTiles(
           {
             scrollTo: async (y, index) => {
@@ -1609,10 +1643,21 @@ async function runFull(j) {
         // causes (lost session, timeout) is really the cancel.
         if (j.cancelled && !(e instanceof Cancelled)) throw new Cancelled();
         throw e;
+      } finally {
+        j.scrolling = false;
       }
     } finally {
-      await exec(tgt, pageRestoreScroll, [gen], 5000).catch(() => {});
-      await escAllFrames(tab.id, false, gen);
+      j.scrolling = false;
+      // Undo the page; on failure retry once, then fall back to a full cleanup.
+      const tryRestore = async (ms) => {
+        const a = await exec(tgt, pageRestoreScroll, [gen], ms).then(() => true, () => false);
+        const b = await escAllFrames(tab.id, false, gen, ms);
+        return a && b;
+      };
+      if (!(await tryRestore(5000))) {
+        await sleep(700);
+        if (!(await tryRestore(1500))) cleanupPage(tab.id); // last resort, not awaited (never throws)
+      }
     }
 
     setProgress(82, "saving");
@@ -1638,7 +1683,8 @@ async function runFull(j) {
     }
     return { ...out, notes };
   } finally {
-    if (probe.type === "iframe") await exec(topTgt, pageTopRestore, [], 5000).catch(() => {});
+    // Also drops window.__fpsTarget (set by pageAnalyzeTop) on early exits.
+    await exec(topTgt, pageTopRestore, [], 5000).catch(() => {});
   }
 }
 
@@ -1688,18 +1734,22 @@ async function runSelection(j) {
     await escAllFrames(j.tab.id, false, j.id);
     // A cancel can race the overlay being drawn; take it down again now that
     // the injection has run.
-    if (injected && j.cancelled) await exec(target(j.tab.id), pageCancelSelection, [], 5000).catch(() => {});
+    // Also when the injection errored or produced no selection.
+    if (injected && (j.cancelled || !res || !res.rect)) {
+      await exec(target(j.tab.id), pageCancelSelection, [], 5000).catch(() => {});
+    }
   }
   if (!res) throw new Error("Couldn't show the selection overlay on this page.");
   if (res.unsupported) throw new Error("Area selection isn't available on this kind of page — use Visible area instead.");
   if (res.cancelled || j.cancelled) throw new Cancelled();
-  setProgress(40);
+  setProgress(40, "capturing", j);
   let shot;
   try {
     await assertStillCapturable(j);
     shot = await dataUrlToBlob(await captureVisible(j.tab.windowId));
   } finally {
-    exec(target(j.tab.id), pageRemoveOverlay, [], 5000).catch(() => {});
+    // Awaited, so a new job can't start before the overlay is gone.
+    await exec(target(j.tab.id), pageRemoveOverlay, [], 5000).catch(() => {});
   }
   setProgress(70, "saving");
   const out = await encodeCrop(shot, res.rect, res.rect.vw, j.format, j.quality);
@@ -1717,6 +1767,15 @@ async function openPreview(tab, url) {
     } catch (_) {}
   }
   await chrome.tabs.create({ url });
+}
+
+// Marks the job as past the point of no return (cancel/stop are refused) and
+// re-broadcasts the saving state without the storedId, so recovery won't
+// delete a capture that has been handed over.
+function commit(j) {
+  if (j.committed) return;
+  j.committed = true;
+  transition(j, "saving", { percent: 95, storedId: null });
 }
 
 async function deliver(j, out) {
@@ -1741,7 +1800,10 @@ async function deliver(j, out) {
     createdAt: Date.now(),
   };
   await fpsPutCapture(record);
-  j.storedId = id; // run() deletes it again if the job ends cancelled
+  j.storedId = id; // finish() deletes it again if the job doesn't complete
+  // Persist the id so a restarted worker can delete the record.
+  transition(j, "saving", { percent: 95 });
+  if (j.cancelled) throw new Cancelled();
   await fpsPruneCaptures().catch(() => {});
   if (j.cancelled) throw new Cancelled();
   const viewerUrl = chrome.runtime.getURL(`viewer.html?id=${encodeURIComponent(id)}`);
@@ -1755,8 +1817,9 @@ async function deliver(j, out) {
     if (alive) {
       const b64 = await blobToBase64(out.blob);
       if (j.cancelled) throw new Cancelled();
+      commit(j);
       try {
-        saved = (await exec(target(tab.id), pageSaveRaw, [b64, out.blob.type, filename], 60000)) === true;
+        saved =(await exec(target(tab.id), pageSaveRaw, [b64, out.blob.type, filename], 60000)) === true;
       } catch (_) {}
     }
     if (saved) {
@@ -1773,10 +1836,12 @@ async function deliver(j, out) {
         ? "This page blocked the direct download, so the capture opened here instead."
         : "The tab was closed, so the capture opened here instead."
     );
-    await fpsPutCapture(record);
     if (j.cancelled) throw new Cancelled();
+    await fpsPutCapture(record);
   }
 
+  if (j.cancelled) throw new Cancelled();
+  commit(j);
   await openPreview(tab, viewerUrl);
   return { message: "Opened in a new tab." };
 }
@@ -1784,13 +1849,22 @@ async function deliver(j, out) {
 // Ends a job in its terminal state and frees the slot.
 async function finish(j, e) {
   try {
-    if (e instanceof Cancelled) {
-      // Don't leave a capture nobody asked to keep in IndexedDB.
-      if (j.storedId) await fpsDeleteCapture(j.storedId).catch(() => {});
-      transition(j, "cancelled", { message: "Capture cancelled." });
+    // Don't leave a capture nobody received (cancelled or failed) in IndexedDB.
+    if (j.storedId && !j.committed) {
+      await fpsDeleteCapture(j.storedId).catch(() => {});
+      j.storedId = null;
+    }
+    const asCancel = e instanceof Cancelled || (j.cancelled && !j.committed);
+    if (asCancel) {
+      if (!(e instanceof Cancelled)) console.warn("Full Page Screenshot: failure after cancel:", e);
+      if (!transition(j, "cancelled", { message: "Capture cancelled." })) {
+        setState({ phase: "cancelled", jobId: j.id, tabId: j.tab ? j.tab.id : null, mode: j.mode, target: j.target, message: "Capture cancelled." });
+      }
     } else {
       console.error("Full Page Screenshot:", e);
-      transition(j, "error", { message: friendlyError(e) });
+      if (!transition(j, "error", { message: friendlyError(e) })) {
+        setState({ phase: "error", jobId: j.id, tabId: j.tab ? j.tab.id : null, mode: j.mode, target: j.target, message: friendlyError(e) });
+      }
     }
   } finally {
     if (job === j) job = null;
@@ -1806,11 +1880,16 @@ async function run(j) {
     const out =
       j.mode === "visible" ? await runVisible(j) : j.mode === "selection" ? await runSelection(j) : await runFull(j);
     if (j.cancelled) throw new Cancelled();
-    // Once deliver() returns, the capture has been handed over (download or
-    // preview tab), so a late cancel no longer applies.
+    // deliver() sets j.committed right before the first irreversible step
+    // (download / preview tab); from then on cancel() is refused.
     const res = await deliver(j, out);
-    transition(j, "done", { percent: 100, message: res.message, previewId: res.previewId });
-    if (job === j) job = null;
+    try {
+      if (!transition(j, "done", { percent: 100, message: res.message, previewId: res.previewId })) {
+        setState({ phase: "done", jobId: j.id, tabId: j.tab ? j.tab.id : null, mode: j.mode, target: j.target, percent: 100, message: res.message, previewId: res.previewId });
+      }
+    } finally {
+      if (job === j) job = null;
+    }
   } catch (e) {
     await finish(j, e);
   }
@@ -1845,6 +1924,8 @@ async function begin(mode, getTab, getOptions) {
     abortSelection: null,
     target: null,
     storedId: null,
+    committed: false,
+    scrolling: false,
   };
   job = j;
   transition(j, "starting");
@@ -1874,12 +1955,22 @@ async function begin(mode, getTab, getOptions) {
 }
 
 // Returns whether the cancel was accepted for the current job.
+// True for a message sent from a web page's content (an injected function).
+// Extension pages — the popup, even when opened in its own tab or window —
+// also carry sender.tab, but are trusted like any other extension page.
+function isPageSender(sender) {
+  if (!sender || !sender.tab) return false;
+  const own = chrome.runtime.getURL("");
+  return !(typeof sender.url === "string" && sender.url.startsWith(own));
+}
+
 function cancel(jobId, sender) {
   const j = job;
   if (!j || !RUNNING.includes(j.phase)) return false;
+  if (j.committed) return false; // already being handed over; too late
   if (jobId != null && jobId !== j.id) return false;
   // A page may only cancel the job running in that very tab, by id.
-  if (sender && sender.tab && (jobId == null || !j.tab || sender.tab.id !== j.tab.id)) return false;
+  if (isPageSender(sender) && (jobId == null || !j.tab || sender.tab.id !== j.tab.id)) return false;
   j.cancelled = true;
   if (j.abortSelection) j.abortSelection();
   if (j.selecting) exec(target(j.tab.id), pageCancelSelection).catch(() => {});
@@ -1896,10 +1987,12 @@ function handleStop(msg, sender) {
   const ok =
     !!j &&
     !j.cancelled &&
+    !j.committed &&
     j.phase === "capturing" &&
     j.mode === "full" &&
+    j.scrolling &&
     (jobId == null || jobId === j.id) &&
-    !(sender && sender.tab && (jobId == null || !j.tab || sender.tab.id !== j.tab.id));
+    !(isPageSender(sender) && (jobId == null || !j.tab || sender.tab.id !== j.tab.id));
   if (ok && !j.stopping) {
     j.stopEarly = true;
     j.stopping = true;
@@ -1963,7 +2056,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({
         running: !!job,
         // The hidden state's `at`, so this can't look newer than a real state.
-        state: show ? s : { phase: "idle", at: s.at || 0 },
+        state: show ? s : { phase: "idle", at: s.at || 0, seq: s.seq || 0 },
         blocked: job ? null : await blockedReason(tab).catch(() => null),
       });
     })();
@@ -2001,6 +2094,9 @@ async function recoverOrphanedJob() {
     if (job && job.id === stored.jobId) return; // a live job's own state
     if (stored.tabId != null) await cleanupPage(stored.tabId);
     if (job) return; // a new capture started meanwhile; its state wins
+    // The dead worker may have stored a capture nobody will ever open.
+    if (stored.storedId) await fpsDeleteCapture(stored.storedId).catch(() => {});
+    if (job) return;
     setState({
       phase: "error",
       jobId: stored.jobId,

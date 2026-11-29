@@ -15,6 +15,18 @@ $("saveKbd").textContent = isMac ? "⌘S" : "Ctrl+S";
 let record = null;
 let objectUrl = null;
 let toastTimer = 0;
+let ready = false; // a capture is loaded and displayable
+let copying = false; // a clipboard write is in flight
+
+function syncButtons() {
+  copyBtn.disabled = !ready || copying;
+  downloadBtn.disabled = !ready;
+}
+
+function setReady(v) {
+  ready = v;
+  syncButtons();
+}
 
 function showToast(text, kind) {
   toast.textContent = text;
@@ -33,6 +45,7 @@ function formatBytes(n) {
 }
 
 function showMissing(text) {
+  setReady(false);
   meta.textContent = "";
   shot.style.display = "none";
   empty.hidden = false;
@@ -40,7 +53,7 @@ function showMissing(text) {
 }
 
 function download() {
-  if (!record) return;
+  if (!ready || !record || !objectUrl) return;
   const a = document.createElement("a");
   a.href = objectUrl;
   a.download = record.filename;
@@ -62,58 +75,77 @@ async function toPng(blob) {
 }
 
 async function copy() {
-  if (!record) return;
-  copyBtn.disabled = true;
+  if (!ready || copying || !record) return;
+  copying = true;
+  syncButtons();
   try {
     await navigator.clipboard.write([new ClipboardItem({ "image/png": toPng(record.blob) })]);
     showToast("Copied to clipboard", "ok");
   } catch (e) {
     showToast("Copy failed: " + ((e && e.message) || e), "err");
   } finally {
-    copyBtn.disabled = false;
+    copying = false;
+    syncButtons();
   }
 }
 
 async function load() {
   const id = new URLSearchParams(location.search).get("id");
   if (!id) return showMissing("No screenshot selected.");
+  let rec;
   try {
-    record = await fpsGetCapture(id);
+    rec = await fpsGetCapture(id);
   } catch (e) {
     return showMissing("Couldn't read the screenshot: " + ((e && e.message) || e));
   }
-  if (!record) {
-    return showMissing("This screenshot is no longer available — only the 5 most recent captures are kept.");
+  if (!rec) {
+    return showMissing(`This screenshot is no longer available — only the ${FPS_KEEP} most recent captures are kept.`);
   }
 
-  objectUrl = URL.createObjectURL(record.blob);
-  shot.src = objectUrl;
-  shot.style.display = "block";
-
-  let host = "";
+  let url;
   try {
-    host = new URL(record.url).hostname;
-  } catch (_) {}
-  document.title = "Screenshot — " + (record.title || host || record.filename);
+    if (!(rec.blob instanceof Blob)) throw new Error("invalid image data");
+    url = URL.createObjectURL(rec.blob);
+    shot.onerror = () => {
+      showMissing("Couldn't display this image.");
+    };
+    shot.src = url;
+    shot.style.display = "block";
 
-  const kind = record.blob.type === "image/jpeg" ? "JPEG" : "PNG";
-  meta.textContent = `${record.width} × ${record.height} px · ${formatBytes(record.blob.size)} · ${kind}`;
-  if (record.url) {
-    meta.append(" · ");
-    const link = document.createElement("a");
-    link.href = record.url;
-    link.textContent = record.title || host || record.url;
-    link.target = "_blank";
-    link.rel = "noopener";
-    meta.append(link);
+    let host = "";
+    try {
+      host = new URL(rec.url).hostname;
+    } catch (_) {}
+    document.title = "Screenshot — " + (rec.title || host || rec.filename);
+
+    const kind = rec.blob.type === "image/jpeg" ? "JPEG" : "PNG";
+    meta.textContent = `${rec.width} × ${rec.height} px · ${formatBytes(rec.blob.size)} · ${kind}`;
+    if (rec.url) {
+      meta.append(" · ");
+      const link = document.createElement("a");
+      link.href = rec.url;
+      link.textContent = rec.title || host || rec.url;
+      link.target = "_blank";
+      link.rel = "noopener";
+      meta.append(link);
+    }
+    if (rec.notes && rec.notes.length) {
+      note.textContent = rec.notes.join(" ");
+      note.style.display = "block";
+    }
+  } catch (e) {
+    if (url) URL.revokeObjectURL(url);
+    return showMissing("Couldn't display this screenshot: " + ((e && e.message) || e));
   }
-  if (record.notes && record.notes.length) {
-    note.textContent = record.notes.join(" ");
-    note.style.display = "block";
-  }
-  copyBtn.disabled = false;
-  downloadBtn.disabled = false;
+  record = rec;
+  objectUrl = url;
+  setReady(true);
 }
+
+window.addEventListener("pagehide", () => {
+  if (objectUrl) URL.revokeObjectURL(objectUrl);
+  objectUrl = null;
+});
 
 shot.addEventListener("click", () => shot.classList.toggle("actual"));
 copyBtn.addEventListener("click", copy);

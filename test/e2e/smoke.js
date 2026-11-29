@@ -177,6 +177,117 @@ const check = (name, ok, detail = "") => {
     c = await pageClean();
     check("stop: page restored", !c.styles && c.hidden === "visible" && c.y === 400, JSON.stringify(c));
 
+    // ---- Round-2 regressions -------------------------------------------------
+    const clearDb = () =>
+      sw.evaluate(() =>
+        fpsTx("readwrite", async (store) => {
+          for (const r of await fpsReq(store.getAll())) store.delete(r.id);
+        })
+      );
+    const dbIds = () => sw.evaluate(() => fpsTx("readonly", (store) => fpsReq(store.getAllKeys())));
+    const seed = (n, prefix) =>
+      sw.evaluate(
+        async ([n, prefix]) => {
+          for (let i = 0; i < n; i++) {
+            await fpsPutCapture({ id: `${prefix}${i}`, blob: new Blob(["x"], { type: "image/png" }), filename: "x.png", width: 1, height: 1, url: "", title: "", notes: [], createdAt: 1000 + i });
+          }
+        },
+        [n, prefix]
+      );
+
+    // R1. A capture cancelled right after it was stored must not evict an older good one.
+    await clearDb();
+    await seed(5, "keep");
+    await sw.evaluate(() => {
+      self.__origPut = fpsPutCapture;
+      fpsPutCapture = async (rec) => {
+        await self.__origPut(rec);
+        if (job) cancel(job.id);
+      };
+    });
+    await startCapture({ mode: "visible", after: "preview" });
+    s = await waitTerminal();
+    await sw.evaluate(() => { fpsPutCapture = self.__origPut; });
+    let ids = await dbIds();
+    check("cancel after store: ends cancelled", s.phase === "cancelled", JSON.stringify(s));
+    check("cancel after store: no older capture evicted, new one deleted", ids.length === 5 && ids.every((i) => i.startsWith("keep")), JSON.stringify(ids));
+    for (const p of ctx.pages()) if (p.url().startsWith("chrome-extension://")) await p.close();
+    await page.bringToFront();
+
+    // R2. Once handed over, a cancel is refused and the job ends done.
+    await clearDb();
+    await sw.evaluate(() => {
+      self.__origOpen = openPreview;
+      openPreview = async (...a) => {
+        self.__lateCancel = handleCancel({}, undefined);
+        return self.__origOpen(...a);
+      };
+    });
+    await startCapture({ mode: "visible", after: "preview" });
+    s = await waitTerminal();
+    const late = await sw.evaluate(() => { openPreview = self.__origOpen; return self.__lateCancel; });
+    check("late cancel: refused once committed", late && late.ok === false, JSON.stringify(late));
+    check("late cancel: job still ends done", s.phase === "done", JSON.stringify(s));
+    for (const p of ctx.pages()) if (p.url().startsWith("chrome-extension://")) await p.close();
+    await page.bringToFront();
+
+    // R3. A page-setup call that arrives after its generation was restored installs nothing.
+    await sw.evaluate(async (id) => {
+      const run = (func, args) => chrome.scripting.executeScript({ target: { tabId: id }, func, args });
+      await run(pageRestoreScroll, ["late-gen"]);
+      self.__lateSetup = (await run(pagePrepScroll, [false, "late-gen"]))[0].result;
+    }, tabId);
+    c = await pageClean();
+    const lateSetup = await sw.evaluate(() => self.__lateSetup);
+    check("late setup: dead generation installs nothing", lateSetup === null && !c.styles && c.hidden === "visible", JSON.stringify({ lateSetup, c }));
+
+    // R4. Stop is refused unless a full capture is actually scrolling.
+    await startCapture({ mode: "full" });
+    const stopEarly = await sw.evaluate(() => handleStop({}, undefined));
+    check("stop: refused before scrolling starts", stopEarly && stopEarly.ok === false, JSON.stringify(stopEarly));
+    await sw.evaluate(() => cancel());
+    await waitTerminal();
+
+    // R5. Recovery deletes a record stored by the orphaned job.
+    await clearDb();
+    await seed(1, "orph");
+    await sw.evaluate(async (id) => {
+      await chrome.storage.session.set({ lastState: { phase: "saving", percent: 95, jobId: "dead2", storedId: "orph0", tabId: id, at: Date.now(), seq: Date.now() } });
+      await recoverOrphanedJob();
+    }, tabId);
+    ids = await dbIds();
+    check("recovery: orphaned job's stored record deleted", ids.length === 0, JSON.stringify(ids));
+
+    // R6. States carry a monotonic seq.
+    const seqs = await sw.evaluate(() => {
+      setState({ phase: "idle" });
+      const a = lastState.seq;
+      setState({ phase: "idle" });
+      return [a, lastState.seq];
+    });
+    check("state: seq is monotonic", typeof seqs[0] === "number" && seqs[1] > seqs[0], JSON.stringify(seqs));
+
+    // R7. Viewer: a record whose bytes aren't an image shows an error, not "Loading…" forever.
+    await clearDb();
+    await sw.evaluate(() => fpsPutCapture({ id: "bad", blob: new Blob(["not an image"], { type: "image/png" }), filename: "bad.png", width: 1, height: 1, url: "", title: "", notes: [], createdAt: Date.now() }));
+    const extIdV = new URL(sw.url()).host;
+    const viewer = await ctx.newPage();
+    await viewer.goto(`chrome-extension://${extIdV}/viewer.html?id=bad`);
+    await viewer.waitForTimeout(1200);
+    const v = await viewer.evaluate(() => ({
+      meta: document.getElementById("meta").textContent,
+      empty: document.getElementById("empty").textContent,
+      copyDisabled: document.getElementById("copy").disabled,
+      dlDisabled: document.getElementById("download").disabled,
+    }));
+    check("viewer: undecodable image -> error state", v.meta !== "Loading…" && v.copyDisabled && v.dlDisabled, JSON.stringify(v));
+    await viewer.goto(`chrome-extension://${extIdV}/viewer.html?id=does-not-exist`);
+    await viewer.waitForTimeout(600);
+    const vm = await viewer.evaluate(() => document.getElementById("empty").textContent);
+    check("viewer: missing record -> message", /no longer available/.test(vm), vm);
+    await viewer.close();
+    await clearDb();
+
     // 7. Popup renders from background state.
     const popup = await ctx.newPage();
     const extId = new URL(sw.url()).host;

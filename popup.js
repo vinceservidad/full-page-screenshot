@@ -23,7 +23,8 @@ const RUNNING = ["starting", "capturing", "saving", "selecting", "waiting"];
 // overlay (`pending`) for the moment between a click and the worker's answer.
 let mode = "full"; // the mode selected for the next capture
 let state = null; // latest worker state; null until the first status is known
-let pending = null; // null | { kind: "starting" | "stopping", at }
+let pending = null; // null | { kind: "starting" | "stopping", at, jobId? }
+let unreachable = false; // the first status request timed out
 let blocked = null; // why the active tab can't be captured (from GET_STATUS)
 let settingsReady = false; // stored options have been loaded into the controls
 
@@ -69,7 +70,10 @@ function isRunning(v) {
 function buttonAction(v) {
   const s = v.state;
   const jobLabel = MODE_META[(s && RUNNING.includes(s.phase) && s.mode) || v.mode].label;
-  if (!s) return { action: "none", label: MODE_META[v.mode].label, disabled: true };
+  if (!s) {
+    if (unreachable) return { action: "retry", label: "Retry", disabled: false };
+    return { action: "none", label: MODE_META[v.mode].label, disabled: true };
+  }
   const stopping = (v.pending && v.pending.kind === "stopping") || !!s.stopping;
   // While a full-page capture scrolls, the main button stops it early and
   // keeps what's been captured (handy on infinite-scroll feeds).
@@ -94,7 +98,7 @@ function statusFor(v) {
   if (v.pending && v.pending.kind === "starting") {
     return [v.mode === "selection" ? "Switch to the page and drag to select…" : "Starting…"];
   }
-  if (!s) return [""];
+  if (!s) return unreachable ? ["Can't reach the extension's background — try again", "err"] : [""];
   const what = s.target && s.target !== "page" ? ` ${s.target}` : "";
   // After a capture the active tab may be one that can't be captured (the
   // preview itself) — say why the button is disabled, without recolouring.
@@ -165,23 +169,45 @@ function render() {
 // whether it was applied.
 function applyState(s) {
   if (!s) return false;
-  if (state && (s.at || 0) < (state.at || 0)) return false;
+  if (state) {
+    // Order by the worker's monotonic seq; fall back to wall-clock `at`.
+    const bySeq = typeof s.seq === "number" && typeof state.seq === "number";
+    if (bySeq ? s.seq < state.seq : (s.at || 0) < (state.at || 0)) return false;
+  }
   state = s;
+  unreachable = false;
   if (pending) {
     if (pending.kind === "starting" && (s.at || 0) >= pending.at) pending = null;
-    else if (pending.kind === "stopping" && (s.stopping || s.phase !== "capturing")) pending = null;
+    else if (
+      pending.kind === "stopping" &&
+      (s.stopping || s.phase !== "capturing" || (pending.jobId && s.jobId && s.jobId !== pending.jobId))
+    ) {
+      pending = null;
+    }
   }
   return true;
 }
 
 async function refreshStatus() {
+  let timer = null;
   try {
-    const res = await chrome.runtime.sendMessage({ type: "GET_STATUS" });
+    const req = chrome.runtime.sendMessage({ type: "GET_STATUS" });
+    const res = await Promise.race([
+      req,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("timeout")), 4000);
+      }),
+    ]);
     // `blocked` is about the active tab, not the job: always take it.
     blocked = (res && res.blocked) || null;
     if (!applyState((res && res.state) || { phase: "idle", at: 0 }) && !state) state = { phase: "idle", at: 0 };
-  } catch (_) {
-    if (!state) state = { phase: "idle", at: 0 };
+  } catch (e) {
+    if (!state) {
+      if (e && e.message === "timeout") unreachable = true;
+      else state = { phase: "idle", at: 0 };
+    }
+  } finally {
+    clearTimeout(timer);
   }
   render();
 }
@@ -267,6 +293,7 @@ chrome.runtime.onMessage.addListener((msg) => {
   if (!msg || msg.type !== "CAPTURE_STATE" || !msg.state) return;
   if (!applyState(msg.state)) return;
   if (RUNNING.includes(msg.state.phase)) blocked = null;
+  else if (["done", "error", "cancelled"].includes(msg.state.phase)) refreshStatus(); // the active tab may now be uncapturable
   render();
   // Seen here, so the worker needn't show it (or its badge) again.
   if (msg.state.phase === "error") chrome.runtime.sendMessage({ type: "ERROR_SEEN", at: msg.state.at }).catch(() => {});
@@ -276,22 +303,35 @@ function jobIdOf(v) {
   return v.state && RUNNING.includes(v.state.phase) ? v.state.jobId : undefined;
 }
 
+// Sends STOP/CANCEL for the current job; resolves to the worker's reply
+// ({ ok } or undefined when it couldn't be read).
 function sendJobMessage(type) {
   const jobId = jobIdOf(view());
-  chrome.runtime.sendMessage(jobId ? { type, jobId } : { type }).catch(() => {});
+  return chrome.runtime.sendMessage(jobId ? { type, jobId } : { type }).catch(() => undefined);
 }
 
 function stopCapture() {
   if (buttonAction(view()).action !== "stop") return;
-  sendJobMessage("STOP_CAPTURE");
-  pending = { kind: "stopping", at: Date.now() };
+  const jobId = jobIdOf(view());
+  const p = { kind: "stopping", at: Date.now(), jobId };
+  pending = p;
   render();
+  sendJobMessage("STOP_CAPTURE").then((res) => {
+    // Refused (too late, or not stoppable): drop the overlay and re-sync.
+    if (res && res.ok === false) {
+      if (pending === p) pending = null;
+      refreshStatus();
+    }
+  });
 }
 
 // The one guard for Esc and the Cancel button.
 function cancelCapture() {
   if (!isRunning(view())) return false;
-  sendJobMessage("CANCEL_CAPTURE");
+  sendJobMessage("CANCEL_CAPTURE").then((res) => {
+    // Refused (already committed/finished): show what the worker says now.
+    if (res && res.ok === false) refreshStatus();
+  });
   return true;
 }
 
@@ -332,7 +372,11 @@ async function startCapture() {
 
 btn.addEventListener("click", () => {
   if (btn.dataset.action === "stop") stopCapture();
-  else startCapture();
+  else if (btn.dataset.action === "retry") {
+    unreachable = false;
+    render();
+    refreshStatus();
+  } else startCapture();
 });
 
 cancelBtn.addEventListener("click", cancelCapture);
