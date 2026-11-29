@@ -19,12 +19,13 @@ const previewLink = $("openPreview");
 
 const RUNNING = ["starting", "capturing", "saving", "selecting", "waiting"];
 
-let mode = "full";
-let phase = "idle";
-let jobMode = null; // mode of the capture the worker is running
-let live = false; // a live state arrived, so a slower GET_STATUS reply is stale
-let previewId = null;
-let blocked = null;
+// The popup renders only from what the worker reports (`state`), plus a local
+// overlay (`pending`) for the moment between a click and the worker's answer.
+let mode = "full"; // the mode selected for the next capture
+let state = null; // latest worker state; null until the first status is known
+let pending = null; // null | { kind: "starting" | "stopping", at }
+let blocked = null; // why the active tab can't be captured (from GET_STATUS)
+let settingsReady = false; // stored options have been loaded into the controls
 
 const MODE_META = {
   full: {
@@ -56,19 +57,29 @@ chrome.commands.getAll().then((cmds) => {
   }
 });
 
-function syncUI() {
-  const running = RUNNING.includes(phase);
-  qualityRow.hidden = formatSel.value !== "jpeg";
-  delayRow.hidden = mode !== "visible";
-  qualityVal.textContent = Math.round(parseFloat(quality.value) * 100) + "%";
-  modeHint.textContent = MODE_META[mode].hint;
-  modeButtons.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.mode === mode)));
+function view() {
+  return { state, pending, blocked, settingsReady, mode };
+}
+
+function isRunning(v) {
+  return (!!v.state && RUNNING.includes(v.state.phase)) || (!!v.pending && v.pending.kind === "starting");
+}
+
+// The one place that decides what the main button is and does.
+function buttonAction(v) {
+  const s = v.state;
+  const jobLabel = MODE_META[(s && RUNNING.includes(s.phase) && s.mode) || v.mode].label;
+  if (!s) return { action: "none", label: MODE_META[v.mode].label, disabled: true };
+  const stopping = (v.pending && v.pending.kind === "stopping") || !!s.stopping;
   // While a full-page capture scrolls, the main button stops it early and
   // keeps what's been captured (handy on infinite-scroll feeds).
-  const canStop = phase === "capturing" && jobMode === "full";
-  btn.textContent = canStop ? "Stop & save" : MODE_META[mode].label;
-  btn.disabled = canStop ? false : running || !!blocked;
-  cancelBtn.hidden = !running;
+  if (s.phase === "capturing" && s.mode === "full") {
+    return stopping
+      ? { action: "none", label: "Stopping…", disabled: true }
+      : { action: "stop", label: "Stop & save", disabled: false };
+  }
+  if (isRunning(v)) return { action: "none", label: jobLabel, disabled: true };
+  return { action: "start", label: MODE_META[v.mode].label, disabled: !!v.blocked || !v.settingsReady };
 }
 
 function setStatus(text, kind) {
@@ -78,34 +89,101 @@ function setStatus(text, kind) {
   status.parentElement.className = "statusRow " + (kind || "");
 }
 
-// Mirrors the service worker's capture state (also used when the popup is
-// reopened mid-capture).
-function render(state) {
-  state = state || { phase: "idle" };
-  phase = state.phase || "idle";
-  jobMode = state.mode || null;
-  const showBar = phase === "capturing" || phase === "saving";
-  barWrap.style.display = showBar ? "block" : "none";
-  bar.style.width = (state.percent || 0) + "%";
-  barWrap.setAttribute("aria-valuenow", String(state.percent || 0));
-  pct.textContent = showBar ? `${state.percent || 0}%` : "";
-
-  const what = state.target && state.target !== "page" ? ` ${state.target}` : "";
+function statusFor(v) {
+  const s = v.state;
+  if (v.pending && v.pending.kind === "starting") {
+    return [v.mode === "selection" ? "Switch to the page and drag to select…" : "Starting…"];
+  }
+  if (!s) return [""];
+  const what = s.target && s.target !== "page" ? ` ${s.target}` : "";
   // After a capture the active tab may be one that can't be captured (the
-  // preview itself) — say why the button is disabled.
-  const tail = blocked ? " " + blocked : "";
-  if (phase === "capturing") setStatus(`Capturing${what}…`);
-  else if (phase === "saving") setStatus("Saving image…");
-  else if (phase === "selecting") setStatus("Drag on the page to select an area (Esc cancels).");
-  else if (phase === "waiting") setStatus(`Capturing in ${state.seconds} s…`);
-  else if (phase === "done") setStatus("✓ " + (state.message || "Done.") + tail, blocked ? "err" : "ok");
-  else if (phase === "error") setStatus("Error: " + (state.message || "capture failed") + tail, "err");
-  else if (phase === "cancelled") setStatus((state.message || "Cancelled.") + tail, blocked ? "err" : "");
-  else if (blocked) setStatus(blocked, "err");
-  else setStatus("");
-  previewId = phase === "done" ? state.previewId || null : null;
-  previewLink.hidden = !previewId;
-  syncUI();
+  // preview itself) — say why the button is disabled, without recolouring.
+  const tail = v.blocked ? " " + v.blocked : "";
+  const stopping = (v.pending && v.pending.kind === "stopping") || !!s.stopping;
+  switch (s.phase) {
+    case "starting":
+      return [s.mode === "selection" ? "Switch to the page and drag to select…" : "Starting…"];
+    case "capturing":
+      return [stopping ? "Stopping — saving what's captured…" : `Capturing${what}…`];
+    case "saving":
+      return ["Saving image…"];
+    case "selecting":
+      return ["Drag on the page to select an area (Esc cancels)."];
+    case "waiting":
+      return [`Capturing in ${s.seconds} s…`];
+    case "done":
+      return ["✓ " + (s.message || "Done.") + tail, "ok"];
+    case "error":
+      return ["Error: " + (s.message || "capture failed") + tail, "err"];
+    case "cancelled":
+      return [(s.message || "Cancelled.") + tail];
+    default:
+      return v.blocked ? [v.blocked, "err"] : [""];
+  }
+}
+
+function previewIdOf(v) {
+  return !v.pending && v.state && v.state.phase === "done" ? v.state.previewId || null : null;
+}
+
+// Derives the whole UI from one view; nothing else touches the controls.
+function render() {
+  const v = view();
+  const s = v.state;
+  const running = isRunning(v);
+  const starting = !!v.pending && v.pending.kind === "starting";
+
+  qualityRow.hidden = formatSel.value !== "jpeg";
+  delayRow.hidden = v.mode !== "visible";
+  qualityVal.textContent = Math.round(parseFloat(quality.value) * 100) + "%";
+  modeHint.textContent = MODE_META[v.mode].hint;
+  modeButtons.forEach((b) => {
+    b.setAttribute("aria-pressed", String(b.dataset.mode === v.mode));
+    b.disabled = !v.settingsReady || running;
+  });
+  for (const el of [formatSel, afterSel, delaySel, quality]) el.disabled = !v.settingsReady;
+
+  const act = buttonAction(v);
+  btn.textContent = act.label;
+  btn.disabled = act.disabled;
+  btn.dataset.action = act.action;
+  cancelBtn.hidden = !running;
+
+  const showBar = !starting && !!s && (s.phase === "capturing" || s.phase === "saving");
+  const percent = (showBar && s.percent) || 0;
+  barWrap.style.display = showBar ? "block" : "none";
+  bar.style.width = percent + "%";
+  barWrap.setAttribute("aria-valuenow", String(percent));
+  pct.textContent = showBar ? `${percent}%` : "";
+
+  const [text, kind] = statusFor(v);
+  setStatus(text, kind);
+  previewLink.hidden = !previewIdOf(v);
+}
+
+// Accepts a worker state if it is at least as new as the one shown. Returns
+// whether it was applied.
+function applyState(s) {
+  if (!s) return false;
+  if (state && (s.at || 0) < (state.at || 0)) return false;
+  state = s;
+  if (pending) {
+    if (pending.kind === "starting" && (s.at || 0) >= pending.at) pending = null;
+    else if (pending.kind === "stopping" && (s.stopping || s.phase !== "capturing")) pending = null;
+  }
+  return true;
+}
+
+async function refreshStatus() {
+  try {
+    const res = await chrome.runtime.sendMessage({ type: "GET_STATUS" });
+    // `blocked` is about the active tab, not the job: always take it.
+    blocked = (res && res.blocked) || null;
+    if (!applyState((res && res.state) || { phase: "idle", at: 0 }) && !state) state = { phase: "idle", at: 0 };
+  } catch (_) {
+    if (!state) state = { phase: "idle", at: 0 };
+  }
+  render();
 }
 
 function currentOptions() {
@@ -118,99 +196,157 @@ function currentOptions() {
   };
 }
 
+let saveTimer = null;
 function saveOptions() {
-  chrome.storage.local.set({ options: currentOptions() });
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  if (!settingsReady) return;
+  chrome.storage.local.set({ options: currentOptions() }).catch(() => {});
+}
+function saveOptionsSoon() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(saveOptions, 250);
 }
 
-async function init() {
-  const { options } = await chrome.storage.local.get(["options"]);
-  if (options) {
-    if (MODE_META[options.mode]) mode = options.mode;
-    if (options.format) formatSel.value = options.format;
-    if (options.quality != null) quality.value = options.quality;
-    if (options.after) afterSel.value = options.after;
-    if (options.delay != null) delaySel.value = String(options.delay);
-  }
-  syncUI();
+function setSelect(sel, value) {
+  if (value == null) return;
+  const v = String(value);
+  if (Array.from(sel.options).some((o) => o.value === v)) sel.value = v;
+}
+
+async function loadOptions() {
   try {
-    const res = await chrome.runtime.sendMessage({ type: "GET_STATUS" });
-    if (live) return;
-    blocked = res && res.blocked;
-    render(res ? res.state : null);
+    const { options } = await chrome.storage.local.get(["options"]);
+    if (options && typeof options === "object") {
+      if (MODE_META[options.mode]) mode = options.mode;
+      setSelect(formatSel, options.format);
+      setSelect(afterSel, options.after);
+      setSelect(delaySel, options.delay);
+      const q = parseFloat(options.quality);
+      const min = parseFloat(quality.min);
+      const max = parseFloat(quality.max);
+      if (Number.isFinite(q)) quality.value = String(Math.min(max, Math.max(min, q)));
+    }
   } catch (_) {
-    render(null);
+    // Fall back to the defaults in the markup.
   }
+  settingsReady = true;
+  render();
+}
+
+function init() {
+  render(); // everything disabled until settings and status are known
+  loadOptions();
+  refreshStatus();
 }
 
 modeButtons.forEach((b) =>
   b.addEventListener("click", () => {
+    if (!settingsReady || isRunning(view())) return;
     mode = b.dataset.mode;
-    syncUI();
+    render();
     saveOptions();
   })
 );
 for (const el of [formatSel, afterSel, delaySel]) {
   el.addEventListener("change", () => {
-    syncUI();
+    render();
     saveOptions();
   });
 }
 quality.addEventListener("input", () => {
-  syncUI();
-  saveOptions();
+  render();
+  saveOptionsSoon();
+});
+quality.addEventListener("change", saveOptions);
+window.addEventListener("pagehide", () => {
+  if (saveTimer) saveOptions();
 });
 
 chrome.runtime.onMessage.addListener((msg) => {
-  if (!msg || msg.type !== "CAPTURE_STATE") return;
-  live = true;
+  if (!msg || msg.type !== "CAPTURE_STATE" || !msg.state) return;
+  if (!applyState(msg.state)) return;
   if (RUNNING.includes(msg.state.phase)) blocked = null;
-  render(msg.state);
+  render();
   // Seen here, so the worker needn't show it (or its badge) again.
   if (msg.state.phase === "error") chrome.runtime.sendMessage({ type: "ERROR_SEEN", at: msg.state.at }).catch(() => {});
 });
 
-btn.addEventListener("click", async () => {
-  if (phase === "capturing" && jobMode === "full") {
-    chrome.runtime.sendMessage({ type: "STOP_CAPTURE" }).catch(() => {});
-    btn.disabled = true;
-    return;
-  }
+function jobIdOf(v) {
+  return v.state && RUNNING.includes(v.state.phase) ? v.state.jobId : undefined;
+}
+
+function sendJobMessage(type) {
+  const jobId = jobIdOf(view());
+  chrome.runtime.sendMessage(jobId ? { type, jobId } : { type }).catch(() => {});
+}
+
+function stopCapture() {
+  if (buttonAction(view()).action !== "stop") return;
+  sendJobMessage("STOP_CAPTURE");
+  pending = { kind: "stopping", at: Date.now() };
+  render();
+}
+
+// The one guard for Esc and the Cancel button.
+function cancelCapture() {
+  if (!isRunning(view())) return false;
+  sendJobMessage("CANCEL_CAPTURE");
+  return true;
+}
+
+async function startCapture() {
+  if (buttonAction(view()).action !== "start") return;
   saveOptions();
   const opts = currentOptions();
-  live = true;
-  phase = "starting";
-  syncUI();
-  setStatus(mode === "selection" ? "Switch to the page and drag to select…" : "Starting…");
+  const startedAt = Date.now();
+  pending = { kind: "starting", at: startedAt };
+  render();
+  const fallback = (message) => {
+    // Only if the worker hasn't reported anything since the click.
+    if (!state || (state.at || 0) < startedAt) state = { phase: "error", message, at: startedAt };
+  };
   try {
     const res = await chrome.runtime.sendMessage({ type: "START_CAPTURE", options: opts });
-    if (!res || !res.ok) {
-      render({ phase: "error", message: (res && res.error) || "could not start" });
+    if (pending && pending.kind === "starting") pending = null;
+    if (res && res.ok) {
+      // The worker broadcasts "starting" before replying; re-sync if missed.
+      if (!state || (state.at || 0) < startedAt) await refreshStatus();
+      else render();
+      // Get out of the way so the page can take the drag (or the menu the user
+      // wants to open during the delay) right away.
+      if (opts.mode === "selection" || (opts.mode === "visible" && opts.delay > 0)) window.close();
       return;
     }
-    // Get out of the way so the page can take the drag (or the menu the user
-    // wants to open during the delay) right away.
-    if (mode === "selection" || (mode === "visible" && opts.delay > 0)) window.close();
+    // Busy: another capture runs — show it (with its Cancel button). Any
+    // other refusal was broadcast as an error state; re-sync in case the
+    // broadcast was missed, and only then fall back to the reply's error.
+    await refreshStatus();
+    if (!(res && res.busy)) fallback((res && res.error) || "could not start");
   } catch (e) {
-    render({ phase: "error", message: (e && e.message) || String(e) });
+    if (pending && pending.kind === "starting") pending = null;
+    fallback((e && e.message) || String(e));
   }
+  render();
+}
+
+btn.addEventListener("click", () => {
+  if (btn.dataset.action === "stop") stopCapture();
+  else startCapture();
 });
 
-cancelBtn.addEventListener("click", () => {
-  chrome.runtime.sendMessage({ type: "CANCEL_CAPTURE" }).catch(() => {});
-});
+cancelBtn.addEventListener("click", cancelCapture);
 
 // Esc in the popup cancels a running capture (the page's own Esc handler only
 // sees keys while the page has focus).
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && RUNNING.includes(phase)) {
-    e.preventDefault();
-    chrome.runtime.sendMessage({ type: "CANCEL_CAPTURE" }).catch(() => {});
-  }
+  if (e.key === "Escape" && cancelCapture()) e.preventDefault();
 });
 
 previewLink.addEventListener("click", (e) => {
   e.preventDefault();
-  if (previewId) chrome.tabs.create({ url: chrome.runtime.getURL(`viewer.html?id=${encodeURIComponent(previewId)}`) });
+  const id = previewIdOf(view());
+  if (id) chrome.tabs.create({ url: chrome.runtime.getURL(`viewer.html?id=${encodeURIComponent(id)}`) });
 });
 
 $("shortcuts").addEventListener("click", (e) => {
