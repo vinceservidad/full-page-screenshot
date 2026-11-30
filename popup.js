@@ -170,9 +170,15 @@ function render() {
 function applyState(s) {
   if (!s) return false;
   if (state) {
-    // Order by the worker's monotonic seq; fall back to wall-clock `at`.
-    const bySeq = typeof s.seq === "number" && typeof state.seq === "number";
-    if (bySeq ? s.seq < state.seq : (s.at || 0) < (state.at || 0)) return false;
+    // A restarted worker starts a new epoch, and its counter may be lower.
+    const sameEpoch = !s.epoch || !state.epoch || s.epoch === state.epoch;
+    if (sameEpoch) {
+      // Order by the worker's monotonic seq; fall back to wall-clock `at`.
+      // An equal seq is the same state again (e.g. a GET_STATUS reply that
+      // crossed its own broadcast), so it must never replace what is shown.
+      const bySeq = typeof s.seq === "number" && typeof state.seq === "number";
+      if (bySeq ? s.seq <= state.seq : (s.at || 0) < (state.at || 0)) return false;
+    }
   }
   state = s;
   unreachable = false;
@@ -318,7 +324,7 @@ function stopCapture() {
   render();
   sendJobMessage("STOP_CAPTURE").then((res) => {
     // Refused (too late, or not stoppable): drop the overlay and re-sync.
-    if (res && res.ok === false) {
+    if (!res || res.ok === false) {
       if (pending === p) pending = null;
       refreshStatus();
     }
@@ -330,7 +336,7 @@ function cancelCapture() {
   if (!isRunning(view())) return false;
   sendJobMessage("CANCEL_CAPTURE").then((res) => {
     // Refused (already committed/finished): show what the worker says now.
-    if (res && res.ok === false) refreshStatus();
+    if (!res || res.ok === false) refreshStatus();
   });
   return true;
 }

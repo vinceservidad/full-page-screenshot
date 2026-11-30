@@ -81,10 +81,11 @@ const TRANSITIONS = {
 
 // Broadcasts, persists and badges a state. Job phases go through transition().
 let lastSeq = 0;
+const WORKER_EPOCH = crypto.randomUUID(); // changes when the worker restarts
 function setState(state) {
   const seq = Math.max(lastSeq + 1, Date.now());
   lastSeq = seq;
-  lastState = { ...state, at: Date.now(), seq };
+  lastState = { ...state, at: Date.now(), seq, epoch: WORKER_EPOCH };
   chrome.runtime.sendMessage({ type: "CAPTURE_STATE", state: lastState }).catch(() => {});
   updateBadge(lastState);
   // Persist every state, so a popup opened later (or a restarted worker) sees it.
@@ -1804,8 +1805,6 @@ async function deliver(j, out) {
   // Persist the id so a restarted worker can delete the record.
   transition(j, "saving", { percent: 95 });
   if (j.cancelled) throw new Cancelled();
-  await fpsPruneCaptures().catch(() => {});
-  if (j.cancelled) throw new Cancelled();
   const viewerUrl = chrome.runtime.getURL(`viewer.html?id=${encodeURIComponent(id)}`);
 
   if (j.after === "download") {
@@ -1883,6 +1882,9 @@ async function run(j) {
     // deliver() sets j.committed right before the first irreversible step
     // (download / preview tab); from then on cancel() is refused.
     const res = await deliver(j, out);
+    // Trim old captures only once this one has been handed over, so a cancelled
+    // capture can never evict an older one, and never the one just stored.
+    await fpsPruneCaptures(j.storedId).catch(() => {});
     try {
       if (!transition(j, "done", { percent: 100, message: res.message, previewId: res.previewId })) {
         setState({ phase: "done", jobId: j.id, tabId: j.tab ? j.tab.id : null, mode: j.mode, target: j.target, percent: 100, message: res.message, previewId: res.previewId });
@@ -2056,7 +2058,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({
         running: !!job,
         // The hidden state's `at`, so this can't look newer than a real state.
-        state: show ? s : { phase: "idle", at: s.at || 0, seq: s.seq || 0 },
+        state: show ? s : { phase: "idle", at: s.at || 0, seq: s.seq || 0, epoch: s.epoch },
         blocked: job ? null : await blockedReason(tab).catch(() => null),
       });
     })();

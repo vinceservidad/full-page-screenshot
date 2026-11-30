@@ -288,6 +288,65 @@ const check = (name, ok, detail = "") => {
     await viewer.close();
     await clearDb();
 
+    // ---- Round-3 regressions (found by the empirical fuzz/observation runs) ----
+    // E1. A live error must stay visible in an open popup (it used to be erased
+    // within ~40 ms when ERROR_SEEN beat the popup's own GET_STATUS refresh).
+    await clearDb();
+    const popE = ctx.waitForEvent("page");
+    await sw.evaluate((u) => chrome.windows.create({ url: u, type: "popup", width: 360, height: 500 }), `chrome-extension://${new URL(sw.url()).host}/popup.html`);
+    const popup2 = await popE;
+    await popup2.waitForLoadState();
+    await popup2.waitForTimeout(500);
+    await sw.evaluate(() => {
+      self.__origCap = captureVisible;
+      captureVisible = async () => { throw new Error("injected capture failure"); };
+    });
+    await startCapture({ mode: "visible", after: "preview" });
+    s = await waitTerminal();
+    await popup2.waitForTimeout(800);
+    const errText = await popup2.evaluate(() => document.getElementById("status").textContent);
+    await sw.evaluate(() => { captureVisible = self.__origCap; });
+    check("popup: live error stays visible", s.phase === "error" && /injected capture failure|Error/i.test(errText), JSON.stringify({ phase: s.phase, errText }));
+    await popup2.close();
+
+    // E2. Backwards clock step: five future-dated records must not make the new capture prune itself.
+    await clearDb();
+    await sw.evaluate(async () => {
+      for (let i = 0; i < 5; i++) await fpsPutCapture({ id: `future${i}`, blob: new Blob(["x"], { type: "image/png" }), filename: "x.png", width: 1, height: 1, url: "", title: "", notes: [], createdAt: Date.now() + 3600e3 + i });
+    });
+    await startCapture({ mode: "visible", after: "preview" });
+    s = await waitTerminal();
+    ids = await dbIds();
+    const fresh = ids.filter((i) => !i.startsWith("future"));
+    check("clock step: new capture survives its own prune", s.phase === "done" && fresh.length === 1 && ids.length === 5, JSON.stringify({ phase: s.phase, ids }));
+    for (const p of ctx.pages()) if (p.url().startsWith("chrome-extension://")) await p.close();
+    await page.bringToFront();
+
+    // E3. Pruning happens only after hand-over: a cancel during a slow prune is refused,
+    // the job ends done, and exactly the oldest record is evicted (none before that point).
+    await clearDb();
+    await seed(5, "keep");
+    await sw.evaluate(() => {
+      self.__origPrune = fpsPruneCaptures;
+      self.__pruneCalls = 0;
+      fpsPruneCaptures = async (...a) => {
+        self.__pruneCalls++;
+        await new Promise((r) => setTimeout(r, 600));
+        return self.__origPrune(...a);
+      };
+    });
+    await startCapture({ mode: "visible", after: "preview" });
+    for (let i = 0; i < 200 && !(await sw.evaluate(() => self.__pruneCalls)); i++) await new Promise((r) => setTimeout(r, 30));
+    const duringPrune = await sw.evaluate(() => handleCancel({}, undefined));
+    s = await waitTerminal();
+    await sw.evaluate(() => { fpsPruneCaptures = self.__origPrune; });
+    ids = await dbIds();
+    check("prune window: cancel refused after hand-over", duringPrune.ok === false && s.phase === "done", JSON.stringify({ duringPrune, phase: s.phase }));
+    check("prune window: only the oldest evicted", ids.length === 5 && !ids.includes("keep0") && ["keep1", "keep2", "keep3", "keep4"].every((k) => ids.includes(k)), JSON.stringify(ids));
+    for (const p of ctx.pages()) if (p.url().startsWith("chrome-extension://")) await p.close();
+    await page.bringToFront();
+    await clearDb();
+
     // 7. Popup renders from background state.
     const popup = await ctx.newPage();
     const extId = new URL(sw.url()).host;

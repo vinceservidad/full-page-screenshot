@@ -70,11 +70,12 @@ function fpsDeleteCapture(id) {
   return fpsTx("readwrite", (store) => fpsReq(store.delete(id)));
 }
 
-// Drop everything but the newest FPS_KEEP captures.
-function fpsPruneCaptures() {
+// Drop everything but the newest FPS_KEEP captures. `keepId` (the capture just
+// stored) always survives, even if a backwards clock step made it look old.
+function fpsPruneCaptures(keepId) {
   return fpsTx("readwrite", async (store) => {
     const all = await fpsReq(store.getAll());
-    all.sort((a, b) => b.createdAt - a.createdAt);
+    all.sort((a, b) => (b.id === keepId) - (a.id === keepId) || b.createdAt - a.createdAt);
     for (const rec of all.slice(FPS_KEEP)) store.delete(rec.id);
   });
 }
