@@ -64,7 +64,6 @@ let lastState = { phase: "idle", at: 0 };
 let badgeTimer = 0;
 
 const RUNNING = ["starting", "waiting", "selecting", "capturing", "saving"];
-const TERMINAL = ["done", "error", "cancelled"];
 
 // The one place job phase changes are allowed. Anything else is ignored.
 const TRANSITIONS = {
@@ -192,9 +191,8 @@ function target(tabId, frameId = 0, documentId) {
 
 async function execRaw(tgt, func, args = [], timeout = PAGE_TIMEOUT) {
   const call = chrome.scripting.executeScript({ target: tgt, func, args });
-  const results = await (timeout
-    ? withTimeout(call, timeout, "The page stopped responding — close any open dialog on it and try again.")
-    : call);
+  const msg = "The page stopped responding — close any open dialog on it and try again.";
+  const results = await withTimeout(call, timeout, msg);
   return results && results[0];
 }
 
@@ -1525,8 +1523,6 @@ async function pickPreviewFrame(tabId, probe) {
 async function runFull(j) {
   const { tab } = j;
   setProgress(3);
-  // Undo anything an interrupted capture left behind in the page.
-  await cleanupPage(tab.id);
   const top = await execRaw(target(tab.id), pageAnalyzeTop);
   const probe = top && top.result;
   if (!probe) throw new Error("Can't read this page's content to capture it.");

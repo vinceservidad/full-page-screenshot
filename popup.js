@@ -168,7 +168,6 @@ function render() {
 // Accepts a worker state if it is at least as new as the one shown. Returns
 // whether it was applied.
 function applyState(s) {
-  if (!s) return false;
   if (state) {
     // A restarted worker starts a new epoch, and its counter may be lower.
     const sameEpoch = !s.epoch || !state.epoch || s.epoch === state.epoch;
