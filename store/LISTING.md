@@ -1,7 +1,7 @@
 # Chrome Web Store listing — copy/paste sheet
 
 Everything the developer dashboard asks for, in dashboard order. Images are in
-this folder.
+`../docs/assets/` (the same files the GitHub Pages site serves).
 
 ## Package
 

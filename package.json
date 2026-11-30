@@ -1,0 +1,13 @@
+{
+  "name": "full-page-screenshot",
+  "private": true,
+  "description": "Dev tooling only. The extension itself has no build step or dependencies.",
+  "scripts": {
+    "test:e2e": "node test/e2e/smoke.js",
+    "test:regress": "node test/regress/run.js",
+    "test:fuzz": "node test/fuzz/fuzz.js"
+  },
+  "devDependencies": {
+    "playwright": "^1.50.0"
+  }
+}

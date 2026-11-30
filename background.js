@@ -63,18 +63,54 @@ let job = null; // the running capture, if any
 let lastState = { phase: "idle", at: 0 };
 let badgeTimer = 0;
 
+const RUNNING = ["starting", "waiting", "selecting", "capturing", "saving"];
+
+// The one place job phase changes are allowed. Anything else is ignored.
+const TRANSITIONS = {
+  idle: ["starting"],
+  starting: ["waiting", "selecting", "capturing", "error", "cancelled"],
+  waiting: ["waiting", "capturing", "error", "cancelled"],
+  selecting: ["capturing", "error", "cancelled"],
+  capturing: ["capturing", "saving", "error", "cancelled"],
+  saving: ["saving", "done", "error", "cancelled"],
+  done: [],
+  error: [],
+  cancelled: [],
+};
+
+// Broadcasts, persists and badges a state. Job phases go through transition().
+let lastSeq = 0;
+const WORKER_EPOCH = crypto.randomUUID(); // changes when the worker restarts
 function setState(state) {
-  lastState = { ...state, at: Date.now() };
+  const seq = Math.max(lastSeq + 1, Date.now());
+  lastSeq = seq;
+  lastState = { ...state, at: Date.now(), seq, epoch: WORKER_EPOCH };
   chrome.runtime.sendMessage({ type: "CAPTURE_STATE", state: lastState }).catch(() => {});
   updateBadge(lastState);
-  // Keep the outcome around for a popup opened later (the worker may restart).
-  if (["done", "error", "cancelled"].includes(state.phase)) {
-    chrome.storage.session.set({ lastState }).catch(() => {});
-  }
+  // Persist every state, so a popup opened later (or a restarted worker) sees it.
+  chrome.storage.session.set({ lastState }).catch(() => {});
 }
 
-function setProgress(percent, phase = "capturing") {
-  setState({ phase, percent: Math.round(clamp(percent, 0, 100)), mode: job && job.mode, target: job && job.target });
+function transition(j, phase, extra = {}) {
+  if (!j || !(TRANSITIONS[j.phase] || []).includes(phase)) {
+    console.warn(`Full Page Screenshot: ignored transition ${j && j.phase} -> ${phase}`);
+    return false;
+  }
+  j.phase = phase;
+  const s = { phase, jobId: j.id, tabId: j.tab ? j.tab.id : null, mode: j.mode, target: j.target, ...extra };
+  if (j.stopping && RUNNING.includes(phase)) s.stopping = true;
+  // Keep the stored-capture id in every running state until committed, so a
+  // restarted worker can delete it.
+  if (j.storedId && !j.committed && RUNNING.includes(phase) && !("storedId" in extra)) s.storedId = j.storedId;
+  if (s.storedId == null) delete s.storedId;
+  setState(s);
+  return true;
+}
+
+// `owner` is the calling job when known; progress never drives a different
+// job than the current one.
+function setProgress(percent, phase = "capturing", owner = null) {
+  if (job && (!owner || owner === job)) transition(job, phase, { percent: Math.round(clamp(percent, 0, 100)) });
 }
 
 function updateBadge(s) {
@@ -85,6 +121,8 @@ function updateBadge(s) {
     chrome.action.setTitle({ title: title || "Full Page Screenshot" }).catch(() => {});
   };
   switch (s.phase) {
+    case "starting":
+      return set("…", "#6366f1", "Full Page Screenshot — starting…");
     case "capturing":
     case "saving":
       return set(`${s.percent || 0}%`, "#6366f1");
@@ -153,9 +191,8 @@ function target(tabId, frameId = 0, documentId) {
 
 async function execRaw(tgt, func, args = [], timeout = PAGE_TIMEOUT) {
   const call = chrome.scripting.executeScript({ target: tgt, func, args });
-  const results = await (timeout
-    ? withTimeout(call, timeout, "The page stopped responding — close any open dialog on it and try again.")
-    : call);
+  const msg = "The page stopped responding — close any open dialog on it and try again.";
+  const results = await withTimeout(call, timeout, msg);
   return results && results[0];
 }
 
@@ -253,6 +290,10 @@ function pageSaveRaw(base64, mime, filename) {
 // is in layout-viewport CSS px as captured (pinch zoom applied), with the
 // viewport width it was measured against.
 function pageSelectRegion(timeoutMs) {
+  // Only one overlay per frame: tear down any left by an earlier selection
+  // (it resolves as cancelled, or is removed if it was already finished).
+  window.dispatchEvent(new Event("__fps_cancel_selection"));
+  window.dispatchEvent(new Event("__fps_remove_overlay"));
   return new Promise((resolve) => {
     const XHTML = "http://www.w3.org/1999/xhtml";
     if (!document.documentElement || document.documentElement.namespaceURI !== XHTML) {
@@ -426,7 +467,9 @@ function pageSelectRegion(timeoutMs) {
       box.style.display = "none";
       hint.style.display = "none";
       window.addEventListener("__fps_remove_overlay", teardown);
-      removeTimer = setTimeout(teardown, 4000);
+      // Long backstop only: the worker always sends __fps_remove_overlay, and a
+      // slow capture (retries) must not outlive the overlay.
+      removeTimer = setTimeout(teardown, 30000);
       frame().then(frame).then(() => setTimeout(() => resolve({ rect: val }), 30));
     };
     const onKey = (e) => {
@@ -643,12 +686,12 @@ function pageFrameInfo() {
 
 // Esc anywhere on the page — including inside iframes that have focus —
 // cancels. Injected into every frame for the duration of a capture.
-function pageEsc(on) {
+function pageEsc(on, jobId) {
   if (window.__fpsEsc) window.removeEventListener("keydown", window.__fpsEsc, true);
   window.__fpsEsc = null;
   if (!on) return true;
   window.__fpsEsc = (e) => {
-    if (e.key === "Escape") chrome.runtime.sendMessage({ type: "CANCEL_CAPTURE" }).catch(() => {});
+    if (e.key === "Escape") chrome.runtime.sendMessage({ type: "CANCEL_CAPTURE", jobId }).catch(() => {});
   };
   window.addEventListener("keydown", window.__fpsEsc, true);
   return true;
@@ -660,12 +703,21 @@ function pageEsc(on) {
 //
 // Prepares the scroller and returns the capture geometry in this frame's CSS
 // px, measured after the capture styles are in place.
-function pagePrepScroll(useElement) {
+//
+// The session (window.__fps) is a small state machine: "prepped" while a
+// capture owns the page, "restoring" once undone (and removed from window).
+// `gen` is the job id; every later injection must present it.
+function pagePrepScroll(useElement, gen) {
+  // A setup that arrives after its job already gave up (queued behind a busy
+  // page) must install nothing: nobody would ever remove it.
+  if (gen != null && window.__fpsDead && window.__fpsDead.has(gen)) return null;
+  const el = useElement ? window.__fpsTarget : null;
+  // An earlier session (any generation) is fully undone first, so nothing it
+  // hid or scrolled is orphaned.
   const prior = window.__fps;
   if (prior) {
-    window.removeEventListener("keydown", prior.onKey, true);
-    window.removeEventListener("wheel", prior.onScrollInput, true);
-    window.removeEventListener("touchmove", prior.onScrollInput, true);
+    if (typeof prior.restore === "function") prior.restore();
+    else delete window.__fps;
   }
   for (const id of ["__fps-style", "__fps-nohover"]) {
     const old = document.getElementById(id);
@@ -674,12 +726,13 @@ function pagePrepScroll(useElement) {
 
   const de = document.documentElement;
   const se = document.scrollingElement || de;
-  const el = useElement ? window.__fpsTarget : null;
   if (useElement && (!el || !el.isConnected)) return null;
   const isHtml = de.namespaceURI === "http://www.w3.org/1999/xhtml";
   // pageAnalyzeTop may already have scrolled the page to show an iframe.
   const orig = window.__fpsTopScroll || { x: window.scrollX, y: window.scrollY };
   const st = {
+    gen: gen == null ? null : gen,
+    phase: "prepped",
     el,
     origin: 0,
     prevTop: el ? el.scrollTop : 0,
@@ -690,6 +743,7 @@ function pagePrepScroll(useElement) {
     hidden: [],
     hiddenSet: new Set(),
     fixedCandidates: null,
+    style: null,
     noHover: null,
   };
   // Esc cancels; wheel/touch/scroll keys are blocked so the user can't move
@@ -698,12 +752,35 @@ function pagePrepScroll(useElement) {
   st.onKey = (e) => {
     if (e.key === "Escape") {
       st.cancelled = true;
-      chrome.runtime.sendMessage({ type: "CANCEL_CAPTURE" }).catch(() => {});
+      chrome.runtime.sendMessage({ type: "CANCEL_CAPTURE", jobId: st.gen }).catch(() => {});
     } else if (SCROLL_KEYS.includes(e.key)) {
       e.preventDefault();
     }
   };
   st.onScrollInput = (e) => e.preventDefault();
+  // Undoes everything this session did. Idempotent; once it has run, any
+  // pageScrollTo still in flight for this session sees phase !== "prepped"
+  // and stops touching the page.
+  st.restore = () => {
+    if (st.phase !== "prepped") return false;
+    st.phase = "restoring";
+    if (window.__fps === st) delete window.__fps;
+    window.removeEventListener("keydown", st.onKey, true);
+    window.removeEventListener("wheel", st.onScrollInput, true);
+    window.removeEventListener("touchmove", st.onScrollInput, true);
+    for (const [e, value, priority] of st.hidden) {
+      if (value) e.style.setProperty("visibility", value, priority);
+      else e.style.removeProperty("visibility");
+      if (e.getAttribute("style") === "") e.removeAttribute("style");
+    }
+    st.hidden = [];
+    st.hiddenSet = new Set();
+    if (st.el && st.el.isConnected) st.el.scrollTo({ top: st.prevTop, behavior: "instant" });
+    for (const [n, top, left] of st.ancestors) n.scrollTo({ top, left, behavior: "instant" });
+    window.scrollTo({ top: st.prevY, left: st.prevX, behavior: "instant" });
+    for (const s of [st.style, st.noHover]) if (s) s.remove();
+    return true;
+  };
   window.addEventListener("keydown", st.onKey, true);
   window.addEventListener("wheel", st.onScrollInput, { capture: true, passive: false });
   window.addEventListener("touchmove", st.onScrollInput, { capture: true, passive: false });
@@ -725,6 +802,7 @@ function pagePrepScroll(useElement) {
       "*,*::before,*::after{scroll-behavior:auto!important;scroll-snap-type:none!important}" +
       (overlayBars ? "*{scrollbar-width:none!important}::-webkit-scrollbar{display:none!important}" : "");
     (document.head || de).appendChild(style);
+    st.style = style;
     // Nothing is hoverable while capturing, so a resting pointer doesn't
     // light up rows, tooltips or hover cards as content scrolls under it.
     const noHover = document.createElement("style");
@@ -788,8 +866,14 @@ function pagePrepScroll(useElement) {
 // opts.preHide (first tile): hide fixed widgets that reach below the first
 // seam, which would otherwise be cut in half. opts.hideFixed (later tiles):
 // hide all fixed widgets, so they appear once instead of in every tile.
+// opts.gen: the session generation (job id); without a matching "prepped"
+// session this does nothing and reports { lost: true }. Re-checked after every
+// await, since the worker may restore the page while this is paused.
 async function pageScrollTo(target, opts) {
-  const st = window.__fps || { hidden: [], hiddenSet: new Set(), origin: 0 };
+  const st = window.__fps;
+  const gen = opts.gen == null ? null : opts.gen;
+  const alive = () => window.__fps === st && st.phase === "prepped";
+  if (!st || st.gen !== gen || !alive()) return { lost: true };
   const el = st.el;
   if (el && !el.isConnected) return { lost: true };
   const t0 = performance.now();
@@ -900,6 +984,7 @@ async function pageScrollTo(target, opts) {
   // two frames, at most 1.5 s).
   await frame();
   await frame();
+  if (!alive()) return { lost: true };
   const probes = hitTest(() => {
     const out = [];
     for (const fx of [0.25, 0.5, 0.75]) {
@@ -912,6 +997,7 @@ async function pageScrollTo(target, opts) {
   const settleBy = performance.now() + 1500;
   for (let still = 0; probes.length && still < 2 && performance.now() < settleBy; ) {
     await frame();
+    if (!alive()) return { lost: true };
     const now = probes.map((p) => p.getBoundingClientRect().top);
     still = now.every((v, i) => Math.abs(v - before[i]) < 0.5) ? still + 1 : 0;
     before = now;
@@ -927,15 +1013,21 @@ async function pageScrollTo(target, opts) {
     return false;
   };
   const deadline = performance.now() + 900;
-  while (performance.now() < deadline && loading()) await sleep(100);
+  while (performance.now() < deadline && loading()) {
+    await sleep(100);
+    if (!alive()) return { lost: true };
+  }
+  if (!alive()) return { lost: true };
   // Scroll handlers may have just shown a back-to-top button or switched a
   // header to position:fixed.
   if (opts.hideFixed && hideFixed()) {
     await frame();
     await frame();
+    if (!alive()) return { lost: true };
   }
   const rest = opts.settle - (performance.now() - t0);
   if (rest > 0) await sleep(rest);
+  if (!alive()) return { lost: true };
 
   // Sticky/fixed bars pinned to the crop edges (catches translucent headers
   // that pixel comparison misses).
@@ -972,7 +1064,7 @@ async function pageScrollTo(target, opts) {
     pinBottom: pinned(edges.top + edges.height - 1, false),
   }));
 
-  if (el && !el.isConnected) return { lost: true };
+  if (!alive() || (el && !el.isConnected)) return { lost: true };
   return {
     top: el ? el.scrollTop - st.origin : window.scrollY,
     maxTop: sc.scrollHeight - sc.clientHeight,
@@ -984,41 +1076,80 @@ async function pageScrollTo(target, opts) {
   };
 }
 
-function pageScrollPos() {
+// null when this generation's session is gone (restored, replaced, or the
+// scroller was removed) — the caller treats that as a lost page.
+function pageScrollPos(gen) {
   const st = window.__fps;
-  if (st && st.el && !st.el.isConnected) return null;
-  return st && st.el ? st.el.scrollTop - st.origin : window.scrollY;
+  if (!st || st.phase !== "prepped" || st.gen !== (gen == null ? null : gen)) return null;
+  if (st.el && !st.el.isConnected) return null;
+  return st.el ? st.el.scrollTop - st.origin : window.scrollY;
 }
 
 // Top frame, iframe mode: undo pageAnalyzeTop's scroll to show the frame.
 function pageTopRestore() {
   const s = window.__fpsTopScroll;
   window.__fpsTopScroll = null;
+  window.__fpsTarget = null;
   if (s) window.scrollTo({ top: s.y, left: s.x, behavior: "instant" });
   return true;
 }
 
-function pageRestoreScroll() {
-  const st = window.__fps;
-  window.__fpsTopScroll = null;
-  if (!st) return false;
-  delete window.__fps;
-  window.__fpsTarget = null;
-  window.removeEventListener("keydown", st.onKey, true);
-  window.removeEventListener("wheel", st.onScrollInput, true);
-  window.removeEventListener("touchmove", st.onScrollInput, true);
-  for (const [e, value, priority] of st.hidden) {
-    if (value) e.style.setProperty("visibility", value, priority);
-    else e.style.removeProperty("visibility");
-    if (e.getAttribute("style") === "") e.removeAttribute("style");
+// Undoes the session of generation `gen` (null = whichever is there). A
+// different generation's session is left alone. With no session at all, a
+// leftover pageAnalyzeTop scroll is still put back.
+function pageRestoreScroll(gen) {
+  if (gen != null) {
+    // Mark the generation dead even with no session yet, so a still-queued
+    // pagePrepScroll for it installs nothing. Keep only the most recent ones.
+    if (!window.__fpsDead) window.__fpsDead = new Set();
+    window.__fpsDead.add(gen);
+    while (window.__fpsDead.size > 20) window.__fpsDead.delete(window.__fpsDead.values().next().value);
   }
-  if (st.el) st.el.scrollTo({ top: st.prevTop, behavior: "instant" });
-  for (const [n, top, left] of st.ancestors || []) n.scrollTo({ top, left, behavior: "instant" });
-  window.scrollTo({ top: st.prevY, left: st.prevX, behavior: "instant" });
+  const st = window.__fps;
+  if (st && gen != null && st.gen !== gen) return false;
+  window.__fpsTarget = null;
+  if (!st) {
+    const s = window.__fpsTopScroll;
+    window.__fpsTopScroll = null;
+    if (s) window.scrollTo({ top: s.y, left: s.x, behavior: "instant" });
+    return false;
+  }
+  window.__fpsTopScroll = null; // the session's own restore covers it (prevX/prevY)
+  if (typeof st.restore === "function") st.restore();
+  else delete window.__fps;
   for (const id of ["__fps-style", "__fps-nohover"]) {
     const style = document.getElementById(id);
     if (style) style.remove();
   }
+  return true;
+}
+
+// Runs in every frame before a capture (and on recovery): removes anything an
+// interrupted capture of any generation left behind.
+function pageCleanup() {
+  const st = window.__fps;
+  if (st && st.gen != null) {
+    if (!window.__fpsDead) window.__fpsDead = new Set();
+    window.__fpsDead.add(st.gen);
+    while (window.__fpsDead.size > 20) window.__fpsDead.delete(window.__fpsDead.values().next().value);
+  }
+  if (st) {
+    if (typeof st.restore === "function") st.restore();
+    else delete window.__fps;
+  } else if (window.__fpsTopScroll) {
+    const s = window.__fpsTopScroll;
+    window.scrollTo({ top: s.y, left: s.x, behavior: "instant" });
+  }
+  window.__fpsTopScroll = null;
+  window.__fpsTarget = null;
+  for (const id of ["__fps-style", "__fps-nohover"]) {
+    const style = document.getElementById(id);
+    if (style) style.remove();
+  }
+  if (window.__fpsEsc) window.removeEventListener("keydown", window.__fpsEsc, true);
+  window.__fpsEsc = null;
+  window.dispatchEvent(new Event("__fps_cancel_selection"));
+  window.dispatchEvent(new Event("__fps_remove_overlay"));
   return true;
 }
 
@@ -1332,12 +1463,34 @@ async function encodeCrop(blob, crop, vw, format, quality) {
 // ===========================================================================
 
 // Esc listeners in every frame (focus may be inside an iframe).
-async function escAllFrames(tabId, on) {
-  await withTimeout(
-    chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: pageEsc, args: [on] }),
-    5000,
-    "timeout"
-  ).catch(() => {});
+// Resolves true on success, false on failure/timeout (never throws).
+async function escAllFrames(tabId, on, jobId, timeoutMs = 5000) {
+  try {
+    await withTimeout(
+      chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        func: pageEsc,
+        args: [on, jobId == null ? null : jobId],
+      }),
+      timeoutMs,
+      "timeout"
+    );
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+// Undo whatever an interrupted capture (of any generation) left in any frame
+// of the tab. Never throws.
+async function cleanupPage(tabId) {
+  try {
+    await withTimeout(
+      chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: pageCleanup }),
+      5000,
+      "timeout"
+    );
+  } catch (_) {}
 }
 
 // The child frame showing the big iframe's document — matched by size, so an
@@ -1370,8 +1523,6 @@ async function pickPreviewFrame(tabId, probe) {
 async function runFull(j) {
   const { tab } = j;
   setProgress(3);
-  // Undo anything an interrupted capture left behind in the page.
-  await exec(target(tab.id), pageRestoreScroll, [], 5000).catch(() => {});
   const top = await execRaw(target(tab.id), pageAnalyzeTop);
   const probe = top && top.result;
   if (!probe) throw new Error("Can't read this page's content to capture it.");
@@ -1414,12 +1565,13 @@ async function runFull(j) {
       }
     }
     j.target = frameMap ? "embedded frame" : useElement ? "inner panel" : "page";
-    await escAllFrames(tab.id, true);
+    await escAllFrames(tab.id, true, j.id);
 
+    const gen = j.id == null ? null : j.id; // session generation in the page
     const notes = [];
     let cap;
     try {
-      const local = await exec(tgt, pagePrepScroll, [useElement]);
+      const local = await exec(tgt, pagePrepScroll, [useElement, gen]);
       if (!local) throw new Error("The page changed before the capture started — try again.");
       let geo;
       let edges = local.crop;
@@ -1457,28 +1609,52 @@ async function runFull(j) {
         notes.push(`The scrolling area is taller than the window, so about ${Math.round(cutPx)} px at its bottom edge couldn't be captured.`);
       }
 
-      cap = await captureTiles(
-        {
-          scrollTo: async (y, index) => {
-            if (j.cancelled) throw new Cancelled();
-            // Settle while the capture rate limit runs down, not after it.
-            const wait = lastCaptureAt + MIN_CAPTURE_GAP - MIN_SETTLE - Date.now();
-            if (wait > 0) await sleep(wait);
-            return exec(tgt, pageScrollTo, [y, { preHide: index === 0, hideFixed: index > 0, settle: MIN_SETTLE, edges }]);
+      try {
+        j.scrolling = true;
+        cap = await captureTiles(
+          {
+            scrollTo: async (y, index) => {
+              if (j.cancelled) throw new Cancelled();
+              // Settle while the capture rate limit runs down, not after it.
+              const wait = lastCaptureAt + MIN_CAPTURE_GAP - MIN_SETTLE - Date.now();
+              if (wait > 0) await sleep(wait);
+              const info = await exec(tgt, pageScrollTo, [
+                y,
+                { preHide: index === 0, hideFixed: index > 0, settle: MIN_SETTLE, edges, gen },
+              ]);
+              if (j.cancelled) throw new Cancelled();
+              return info;
+            },
+            capture: async () => {
+              await assertStillCapturable(j);
+              return dataUrlToBlob(await captureVisible(tab.windowId));
+            },
+            position: () => exec(tgt, pageScrollPos, [gen]),
+            shouldStop: () => j.stopEarly,
+            progress: (f) => setProgress(5 + f * 75),
           },
-          capture: async () => {
-            await assertStillCapturable(j);
-            return dataUrlToBlob(await captureVisible(tab.windowId));
-          },
-          position: () => exec(tgt, pageScrollPos),
-          shouldStop: () => j.stopEarly,
-          progress: (f) => setProgress(5 + f * 75),
-        },
-        geo
-      );
+          geo
+        );
+      } catch (e) {
+        // A cancel restores the page under the capture; whatever error that
+        // causes (lost session, timeout) is really the cancel.
+        if (j.cancelled && !(e instanceof Cancelled)) throw new Cancelled();
+        throw e;
+      } finally {
+        j.scrolling = false;
+      }
     } finally {
-      await exec(tgt, pageRestoreScroll, [], 5000).catch(() => {});
-      await escAllFrames(tab.id, false);
+      j.scrolling = false;
+      // Undo the page; on failure retry once, then fall back to a full cleanup.
+      const tryRestore = async (ms) => {
+        const a = await exec(tgt, pageRestoreScroll, [gen], ms).then(() => true, () => false);
+        const b = await escAllFrames(tab.id, false, gen, ms);
+        return a && b;
+      };
+      if (!(await tryRestore(5000))) {
+        await sleep(700);
+        if (!(await tryRestore(1500))) cleanupPage(tab.id); // last resort, not awaited (never throws)
+      }
     }
 
     setProgress(82, "saving");
@@ -1504,16 +1680,18 @@ async function runFull(j) {
     }
     return { ...out, notes };
   } finally {
-    if (probe.type === "iframe") await exec(topTgt, pageTopRestore, [], 5000).catch(() => {});
+    // Also drops window.__fpsTarget (set by pageAnalyzeTop) on early exits.
+    await exec(topTgt, pageTopRestore, [], 5000).catch(() => {});
   }
 }
 
 async function runVisible(j) {
   for (let left = j.delay; left > 0; left--) {
     if (j.cancelled) throw new Cancelled();
-    setState({ phase: "waiting", seconds: left });
+    transition(j, "waiting", { seconds: left });
     await sleep(1000);
   }
+  if (j.cancelled) throw new Cancelled();
   setProgress(30);
   await assertStillCapturable(j);
   const opts = j.format === "jpeg" ? { format: "jpeg", quality: Math.round(j.quality * 100) } : { format: "png" };
@@ -1525,17 +1703,23 @@ async function runVisible(j) {
 }
 
 async function runSelection(j) {
-  setState({ phase: "selecting" });
+  if (j.cancelled) throw new Cancelled();
+  // The abort exists before the first await, so a cancel at any point from
+  // here on settles the selection.
+  const aborted = new Promise((resolve) => {
+    j.abortSelection = () => resolve({ cancelled: true });
+  });
   j.selecting = true;
-  await escAllFrames(j.tab.id, true);
+  transition(j, "selecting");
   let res;
+  let injected = false;
   try {
+    await escAllFrames(j.tab.id, true, j.id);
+    if (j.cancelled) throw new Cancelled();
     // The page settles this itself (drag, Esc, its own timeout, navigation);
     // the worker-side timeout and abort cover a page that never answers
     // (e.g. frozen in the back/forward cache).
-    const aborted = new Promise((resolve) => {
-      j.abortSelection = () => resolve({ cancelled: true });
-    });
+    injected = true;
     const selection = exec(target(j.tab.id), pageSelectRegion, [SELECTION_TIMEOUT], SELECTION_TIMEOUT + 15000).catch(
       (e) => (/stopped responding/.test(errText(e)) ? { cancelled: true } : { error: e })
     );
@@ -1544,18 +1728,25 @@ async function runSelection(j) {
   } finally {
     j.selecting = false;
     j.abortSelection = null;
-    await escAllFrames(j.tab.id, false);
+    await escAllFrames(j.tab.id, false, j.id);
+    // A cancel can race the overlay being drawn; take it down again now that
+    // the injection has run.
+    // Also when the injection errored or produced no selection.
+    if (injected && (j.cancelled || !res || !res.rect)) {
+      await exec(target(j.tab.id), pageCancelSelection, [], 5000).catch(() => {});
+    }
   }
   if (!res) throw new Error("Couldn't show the selection overlay on this page.");
   if (res.unsupported) throw new Error("Area selection isn't available on this kind of page — use Visible area instead.");
   if (res.cancelled || j.cancelled) throw new Cancelled();
-  setProgress(40);
+  setProgress(40, "capturing", j);
   let shot;
   try {
     await assertStillCapturable(j);
     shot = await dataUrlToBlob(await captureVisible(j.tab.windowId));
   } finally {
-    exec(target(j.tab.id), pageRemoveOverlay, [], 5000).catch(() => {});
+    // Awaited, so a new job can't start before the overlay is gone.
+    await exec(target(j.tab.id), pageRemoveOverlay, [], 5000).catch(() => {});
   }
   setProgress(70, "saving");
   const out = await encodeCrop(shot, res.rect, res.rect.vw, j.format, j.quality);
@@ -1573,6 +1764,15 @@ async function openPreview(tab, url) {
     } catch (_) {}
   }
   await chrome.tabs.create({ url });
+}
+
+// Marks the job as past the point of no return (cancel/stop are refused) and
+// re-broadcasts the saving state without the storedId, so recovery won't
+// delete a capture that has been handed over.
+function commit(j) {
+  if (j.committed) return;
+  j.committed = true;
+  transition(j, "saving", { percent: 95, storedId: null });
 }
 
 async function deliver(j, out) {
@@ -1597,7 +1797,9 @@ async function deliver(j, out) {
     createdAt: Date.now(),
   };
   await fpsPutCapture(record);
-  fpsPruneCaptures().catch(() => {});
+  j.storedId = id; // finish() deletes it again if the job doesn't complete
+  // Persist the id so a restarted worker can delete the record.
+  transition(j, "saving", { percent: 95 });
   if (j.cancelled) throw new Cancelled();
   const viewerUrl = chrome.runtime.getURL(`viewer.html?id=${encodeURIComponent(id)}`);
 
@@ -1610,8 +1812,9 @@ async function deliver(j, out) {
     if (alive) {
       const b64 = await blobToBase64(out.blob);
       if (j.cancelled) throw new Cancelled();
+      commit(j);
       try {
-        saved = (await exec(target(tab.id), pageSaveRaw, [b64, out.blob.type, filename], 60000)) === true;
+        saved =(await exec(target(tab.id), pageSaveRaw, [b64, out.blob.type, filename], 60000)) === true;
       } catch (_) {}
     }
     if (saved) {
@@ -1628,71 +1831,173 @@ async function deliver(j, out) {
         ? "This page blocked the direct download, so the capture opened here instead."
         : "The tab was closed, so the capture opened here instead."
     );
+    if (j.cancelled) throw new Cancelled();
     await fpsPutCapture(record);
   }
 
+  if (j.cancelled) throw new Cancelled();
+  commit(j);
   await openPreview(tab, viewerUrl);
   return { message: "Opened in a new tab." };
 }
 
+// Ends a job in its terminal state and frees the slot.
+async function finish(j, e) {
+  try {
+    // Don't leave a capture nobody received (cancelled or failed) in IndexedDB.
+    if (j.storedId && !j.committed) {
+      await fpsDeleteCapture(j.storedId).catch(() => {});
+      j.storedId = null;
+    }
+    const asCancel = e instanceof Cancelled || (j.cancelled && !j.committed);
+    if (asCancel) {
+      if (!(e instanceof Cancelled)) console.warn("Full Page Screenshot: failure after cancel:", e);
+      if (!transition(j, "cancelled", { message: "Capture cancelled." })) {
+        setState({ phase: "cancelled", jobId: j.id, tabId: j.tab ? j.tab.id : null, mode: j.mode, target: j.target, message: "Capture cancelled." });
+      }
+    } else {
+      console.error("Full Page Screenshot:", e);
+      if (!transition(j, "error", { message: friendlyError(e) })) {
+        setState({ phase: "error", jobId: j.id, tabId: j.tab ? j.tab.id : null, mode: j.mode, target: j.target, message: friendlyError(e) });
+      }
+    }
+  } finally {
+    if (job === j) job = null;
+  }
+}
+
 async function run(j) {
   try {
+    await recovery;
+    // Undo anything a previous (crashed or interrupted) capture left behind.
+    await cleanupPage(j.tab.id);
+    if (j.cancelled) throw new Cancelled();
     const out =
       j.mode === "visible" ? await runVisible(j) : j.mode === "selection" ? await runSelection(j) : await runFull(j);
     if (j.cancelled) throw new Cancelled();
+    // deliver() sets j.committed right before the first irreversible step
+    // (download / preview tab); from then on cancel() is refused.
     const res = await deliver(j, out);
-    setState({ phase: "done", percent: 100, message: res.message, previewId: res.previewId });
-  } catch (e) {
-    if (e instanceof Cancelled) setState({ phase: "cancelled", message: "Capture cancelled." });
-    else {
-      console.error("Full Page Screenshot:", e);
-      setState({ phase: "error", message: friendlyError(e) });
+    // Trim old captures only once this one has been handed over, so a cancelled
+    // capture can never evict an older one, and never the one just stored.
+    await fpsPruneCaptures(j.storedId).catch(() => {});
+    try {
+      if (!transition(j, "done", { percent: 100, message: res.message, previewId: res.previewId })) {
+        setState({ phase: "done", jobId: j.id, tabId: j.tab ? j.tab.id : null, mode: j.mode, target: j.target, percent: 100, message: res.message, previewId: res.previewId });
+      }
+    } finally {
+      if (job === j) job = null;
     }
-  } finally {
-    job = null;
+  } catch (e) {
+    await finish(j, e);
   }
 }
 
-async function begin(tab, raw = {}) {
+const MODES = ["full", "visible", "selection"];
+
+// Claims the job slot synchronously (before any await), so a cancel or a
+// second trigger arriving while the tab/options are still loading sees it.
+// getTab/getOptions may return values or promises.
+async function begin(mode, getTab, getOptions) {
   if (job) {
     return {
       ok: false,
+      busy: true,
       error: job.selecting ? "Finish or cancel the current selection first (Esc)." : "A capture is already running.",
     };
   }
-  // Claim the slot before any await so two triggers can't both start.
   const j = {
-    tab,
-    mode: ["full", "visible", "selection"].includes(raw.mode) ? raw.mode : "full",
-    format: raw.format === "jpeg" ? "jpeg" : "png",
-    quality: typeof raw.quality === "number" ? clamp(raw.quality, 0.5, 1) : 0.92,
-    after: raw.after === "download" ? "download" : "preview",
-    delay: raw.mode === "visible" ? clamp(Math.round(Number(raw.delay) || 0), 0, 10) : 0,
+    id: crypto.randomUUID(),
+    phase: "idle",
+    tab: null,
+    mode: MODES.includes(mode) ? mode : "full",
+    format: "png",
+    quality: 0.92,
+    after: "preview",
+    delay: 0,
     cancelled: false,
     stopEarly: false,
+    stopping: false,
     selecting: false,
     abortSelection: null,
     target: null,
+    storedId: null,
+    committed: false,
+    scrolling: false,
   };
   job = j;
-  const reason = await blockedReason(tab).catch(friendlyError);
-  if (reason) {
-    job = null;
-    setState({ phase: "error", message: reason });
-    return { ok: false, error: reason };
+  transition(j, "starting");
+  try {
+    await recovery;
+    if (j.cancelled) throw new Cancelled();
+    const raw = (await getOptions()) || {};
+    if (j.cancelled) throw new Cancelled();
+    j.format = raw.format === "jpeg" ? "jpeg" : "png";
+    j.quality = typeof raw.quality === "number" ? clamp(raw.quality, 0.5, 1) : 0.92;
+    j.after = raw.after === "download" ? "download" : "preview";
+    j.delay = j.mode === "visible" ? clamp(Math.round(Number(raw.delay) || 0), 0, 10) : 0;
+    const tab = await getTab();
+    if (j.cancelled) throw new Cancelled();
+    if (tab && tab.id != null) j.tab = tab;
+    const reason = await blockedReason(tab).catch(friendlyError);
+    if (j.cancelled) throw new Cancelled();
+    if (reason) throw new Error(reason);
+  } catch (e) {
+    await finish(j, e);
+    return e instanceof Cancelled
+      ? { ok: false, cancelled: true, error: "Capture cancelled." }
+      : { ok: false, error: friendlyError(e) };
   }
-  setProgress(1);
   run(j);
-  return { ok: true };
+  return { ok: true, jobId: j.id };
 }
 
-function cancel() {
-  if (!job) return;
-  job.cancelled = true;
-  if (job.selecting) {
-    exec(target(job.tab.id), pageCancelSelection).catch(() => {});
-    if (job.abortSelection) job.abortSelection();
+// Returns whether the cancel was accepted for the current job.
+// True for a message sent from a web page's content (an injected function).
+// Extension pages — the popup, even when opened in its own tab or window —
+// also carry sender.tab, but are trusted like any other extension page.
+function isPageSender(sender) {
+  if (!sender || !sender.tab) return false;
+  const own = chrome.runtime.getURL("");
+  return !(typeof sender.url === "string" && sender.url.startsWith(own));
+}
+
+function cancel(jobId, sender) {
+  const j = job;
+  if (!j || !RUNNING.includes(j.phase)) return false;
+  if (j.committed) return false; // already being handed over; too late
+  if (jobId != null && jobId !== j.id) return false;
+  // A page may only cancel the job running in that very tab, by id.
+  if (isPageSender(sender) && (jobId == null || !j.tab || sender.tab.id !== j.tab.id)) return false;
+  j.cancelled = true;
+  if (j.abortSelection) j.abortSelection();
+  if (j.selecting) exec(target(j.tab.id), pageCancelSelection).catch(() => {});
+  return true;
+}
+
+function handleCancel(msg, sender) {
+  return { ok: cancel(msg && msg.jobId, sender) };
+}
+
+function handleStop(msg, sender) {
+  const j = job;
+  const jobId = msg && msg.jobId;
+  const ok =
+    !!j &&
+    !j.cancelled &&
+    !j.committed &&
+    j.phase === "capturing" &&
+    j.mode === "full" &&
+    j.scrolling &&
+    (jobId == null || jobId === j.id) &&
+    !(isPageSender(sender) && (jobId == null || !j.tab || sender.tab.id !== j.tab.id));
+  if (ok && !j.stopping) {
+    j.stopEarly = true;
+    j.stopping = true;
+    const percent = lastState.jobId === j.id ? lastState.percent : undefined;
+    transition(j, "capturing", percent != null ? { percent } : {});
   }
+  return { ok };
 }
 
 function markErrorSeen(s) {
@@ -1709,19 +2014,19 @@ async function activeTab() {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || sender.id !== chrome.runtime.id) return;
   if (msg.type === "START_CAPTURE") {
-    activeTab()
-      .then((tab) => begin(tab, msg.options || {}))
-      .then(sendResponse, (e) => sendResponse({ ok: false, error: friendlyError(e) }));
+    const options = msg.options || {};
+    // begin() claims the job and broadcasts "starting" synchronously.
+    begin(options.mode, activeTab, () => options).then(sendResponse, (e) =>
+      sendResponse({ ok: false, error: friendlyError(e) })
+    );
     return true;
   }
   if (msg.type === "CANCEL_CAPTURE") {
-    cancel();
-    sendResponse({ ok: true });
+    sendResponse(handleCancel(msg, sender));
     return;
   }
   if (msg.type === "STOP_CAPTURE") {
-    if (job) job.stopEarly = true;
-    sendResponse({ ok: true });
+    sendResponse(handleStop(msg, sender));
     return;
   }
   if (msg.type === "ERROR_SEEN") {
@@ -1732,6 +2037,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.type === "GET_STATUS") {
     (async () => {
+      await recovery;
       const tab = await activeTab().catch(() => null);
       let s = lastState;
       if (!job && s.phase === "idle") {
@@ -1747,7 +2053,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (unseenError) markErrorSeen(s);
       sendResponse({
         running: !!job,
-        state: show ? s : { phase: "idle" },
+        // The hidden state's `at`, so this can't look newer than a real state.
+        state: show ? s : { phase: "idle", at: s.at || 0, seq: s.seq || 0, epoch: s.epoch },
         blocked: job ? null : await blockedReason(tab).catch(() => null),
       });
     })();
@@ -1761,9 +2068,45 @@ const COMMAND_MODES = {
   "capture-selection": "selection",
 };
 
-chrome.commands.onCommand.addListener(async (command, tab) => {
+chrome.commands.onCommand.addListener((command, tab) => {
   const mode = COMMAND_MODES[command];
   if (!mode) return;
-  const { options = {} } = await chrome.storage.local.get(["options"]);
-  await begin(tab && tab.id != null ? tab : await activeTab(), { ...options, mode });
+  // begin() claims the job before the options/tab are loaded.
+  begin(
+    mode,
+    () => (tab && tab.id != null ? tab : activeTab()),
+    async () => (await chrome.storage.local.get(["options"])).options || {}
+  );
 });
+
+// ===========================================================================
+// Startup recovery. A worker restart loses the in-memory job; a RUNNING state
+// in storage.session then belongs to a job that no longer exists.
+// ===========================================================================
+
+async function recoverOrphanedJob() {
+  const got = await chrome.storage.session.get("lastState").catch(() => ({}));
+  const stored = got && got.lastState;
+  if (!stored) return;
+  if (RUNNING.includes(stored.phase)) {
+    if (job && job.id === stored.jobId) return; // a live job's own state
+    if (stored.tabId != null) await cleanupPage(stored.tabId);
+    if (job) return; // a new capture started meanwhile; its state wins
+    // The dead worker may have stored a capture nobody will ever open.
+    if (stored.storedId) await fpsDeleteCapture(stored.storedId).catch(() => {});
+    if (job) return;
+    setState({
+      phase: "error",
+      jobId: stored.jobId,
+      tabId: stored.tabId,
+      mode: stored.mode,
+      message: "The previous capture was interrupted — please try again.",
+    });
+  } else if (stored.phase === "done" && !job) {
+    // The 4 s timer that clears the ✓ badge died with the old worker.
+    updateBadge({ phase: "idle" });
+  }
+}
+
+// begin/run and GET_STATUS await this before reading state.
+const recovery = recoverOrphanedJob().catch((e) => console.warn("Full Page Screenshot: recovery failed", e));
